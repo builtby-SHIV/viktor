@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -10,6 +11,11 @@ type vector struct {
 	vector	[]float32
 	pos		map[string]int
 	dim		int
+}
+
+type scores struct {
+	id		string
+	score	float32
 }
 
 func similarity(vec1, vec2 []float32) float32 {
@@ -41,7 +47,7 @@ func normalize(vec []float32) []float32 {
 	return vec
 }
 
-func (vect vector) add(id string, vec []float32) ([]float32, error) {
+func (vect *vector) add(id string, vec []float32) ([]float32, error) {
 	if len(vec) != vect.dim {
 		return nil, fmt.Errorf("vector of a different dimension")
 	}
@@ -56,4 +62,22 @@ func (vect vector) add(id string, vec []float32) ([]float32, error) {
 	}
 
 	return vect.vector, nil
+}
+
+func (vect *vector) search(query []float32) []*scores {
+	var similar []*scores
+	
+	for id, off := range vect.pos {
+		score := similarity(query, vect.vector[off: off + vect.dim])
+		similar = append(similar, &scores{ id, score })
+	}
+
+	slices.SortFunc(similar, func(a, b *scores) int {
+			return cmp.Or(
+				cmp.Compare(a.score, b.score),
+				cmp.Compare(a.id, b.id),
+			)
+		})
+
+	return similar[:5]
 }
