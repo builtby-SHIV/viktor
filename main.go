@@ -1,6 +1,16 @@
 package main
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"slices"
+)
+
+type vector struct {
+	vector	[]float32
+	pos		map[string]int
+	dim		int
+}
 
 func similarity(vec1, vec2 []float32) float32 {
 	if len(vec1) != len(vec2) {
@@ -29,4 +39,21 @@ func normalize(vec []float32) []float32 {
 	}
 
 	return vec
+}
+
+func (vect vector) add(id string, vec []float32) ([]float32, error) {
+	if len(vec) != vect.dim {
+		return nil, fmt.Errorf("vector of a different dimension")
+	}
+	
+	off, ok := vect.pos[id]
+	vec = normalize(vec)
+	if ok {
+		vect.vector = slices.Replace(vect.vector, off, off + vect.dim, vec...)
+	} else {
+		vect.pos[id] = len(vect.vector)
+		vect.vector = append(vect.vector, vec...)
+	}
+
+	return vect.vector, nil
 }
