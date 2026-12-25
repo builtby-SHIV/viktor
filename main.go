@@ -1,11 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"slices"
+	"time"
 )
+
+const (
+	ollamaEmbedURL = "http://localhost:11434/api/embed"
+	embedModel     = "nomic-embed-text"
+)
+
+var embedClient = &http.Client{Timeout: 60 * time.Second}
 
 type vector struct {
 	vector	[]float32
@@ -64,7 +76,11 @@ func (vect *vector) add(id string, vec []float32) ([]float32, error) {
 	return vect.vector, nil
 }
 
-func (vect *vector) search(query []float32) []*scores {
+func (vect *vector) search(query []float32) ([]*scores, error) {
+	if len(query) != vect.dim {
+		return nil, fmt.Errorf("query vector of different dimension")
+	}
+	
 	var similar []*scores
 	
 	for id, off := range vect.pos {
@@ -74,10 +90,48 @@ func (vect *vector) search(query []float32) []*scores {
 
 	slices.SortFunc(similar, func(a, b *scores) int {
 			return cmp.Or(
-				cmp.Compare(a.score, b.score),
+				cmp.Compare(b.score, a.score),
 				cmp.Compare(a.id, b.id),
 			)
 		})
 
-	return similar[:5]
+	return similar[:min(5, len(similar))], nil
+}
+
+func embed(text string) ([]float32, error) {
+	if text == "" {
+		return nil, fmt.Errorf("cannot embed empty text")
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"model":    embedModel,
+		"input":    text,
+		"truncate": false,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encoding embed request: %w", err)
+	}
+
+	resp, err := embedClient.Post(ollamaEmbedURL, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("calling ollama: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("ollama returned %s: %s", resp.Status, bytes.TrimSpace(msg))
+	}
+
+	var result struct {
+		Embeddings [][]float32
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decoding embed response: %w", err)
+	}
+	if len(result.Embeddings) != 1 {
+		return nil, fmt.Errorf("expected 1 embedding, got %d", len(result.Embeddings))
+	}
+
+	return result.Embeddings[0], nil
 }
