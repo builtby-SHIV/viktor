@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"slices"
@@ -22,6 +24,7 @@ var embedClient = &http.Client{Timeout: 60 * time.Second}
 type vector struct {
 	vector	[]float32
 	pos		map[string]int
+	ids		[]string // ids[i] belongs to vector[i*dim : (i+1)*dim]
 	dim		int
 }
 
@@ -70,10 +73,54 @@ func (vect *vector) add(id string, vec []float32) ([]float32, error) {
 		vect.vector = slices.Replace(vect.vector, off, off + vect.dim, vec...)
 	} else {
 		vect.pos[id] = len(vect.vector)
+		vect.ids = append(vect.ids, id)
 		vect.vector = append(vect.vector, vec...)
 	}
 
 	return vect.vector, nil
+}
+
+// delete fills the gap with the last vector, so nothing else has to move.
+func (vect *vector) delete(id string) bool {
+	off, ok := vect.pos[id]
+	if !ok {
+		return false
+	}
+
+	last := len(vect.vector) - vect.dim
+	lastID := vect.ids[len(vect.ids)-1]
+
+	copy(vect.vector[off:off+vect.dim], vect.vector[last:])
+	vect.ids[off/vect.dim] = lastID
+	vect.pos[lastID] = off
+	delete(vect.pos, id)
+
+	vect.ids[len(vect.ids)-1] = "" // let the garbage collector free the string
+	vect.ids = vect.ids[:len(vect.ids)-1]
+	vect.vector = vect.vector[:last]
+
+	return true
+}
+
+// replace swaps oldID for newID. If oldID doesn't exist, newID is simply added.
+func (vect *vector) replace(oldID, newID string, vec []float32) error {
+	if len(vec) != vect.dim {
+		return fmt.Errorf("vector of a different dimension")
+	}
+
+	off, oldExists := vect.pos[oldID]
+	_, newExists := vect.pos[newID]
+
+	if oldExists && !newExists {
+		vect.ids[off/vect.dim] = newID
+		vect.pos[newID] = off
+		delete(vect.pos, oldID)
+	} else if oldID != newID {
+		vect.delete(oldID)
+	}
+
+	_, err := vect.add(newID, vec)
+	return err
 }
 
 func (vect *vector) search(query []float32) ([]*scores, error) {
@@ -81,6 +128,7 @@ func (vect *vector) search(query []float32) ([]*scores, error) {
 		return nil, fmt.Errorf("query vector of different dimension")
 	}
 	
+	query = normalize(slices.Clone(query))
 	var similar []*scores
 	
 	for id, off := range vect.pos {
@@ -134,4 +182,15 @@ func embed(text string) ([]float32, error) {
 	}
 
 	return result.Embeddings[0], nil
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8080", "address to listen on")
+	dir := flag.String("data", "data", "folder for the snapshot and WAL")
+	dim := flag.Int("dim", 768, "how many numbers each vector has")
+	flag.Parse()
+
+	if err := serve(*addr, *dir, *dim); err != nil {
+		log.Fatal(err)
+	}
 }
