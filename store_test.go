@@ -87,12 +87,12 @@ func TestInvalidInput(t *testing.T) {
 
 func TestAPI(t *testing.T) {
 	fake := map[string][]float32{"dog": {.9, .1}, "car": {.1, .9}, "truck": {.2, .9}, "puppy": {.8, .2}}
-	h := newHandler(open(t, t.TempDir(), 2), func(text string) ([]float32, error) {
+	h := routes(&api{open(t, t.TempDir(), 2), func(text string) ([]float32, error) {
 		if v, ok := fake[text]; ok {
 			return slices.Clone(v), nil
 		}
 		return nil, errors.New("model is offline")
-	})
+	}})
 	for _, step := range []struct {
 		path, body string
 		status     int

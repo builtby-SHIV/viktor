@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,31 +15,22 @@ import (
 
 const maxBody = 16 << 20 // 16 MiB
 
-// errEmbed marks failures of the embedding model rather than of the store.
 var errEmbed = errors.New("embedding failed")
 
 func serve(addr, dir string, dim int) error {
-	// Listen first: starting the server twice by accident then fails here,
-	// before the second copy touches the data files.
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-
 	s, err := openStore(dir, dim)
 	if err != nil {
 		return err
 	}
 	defer s.close()
 
-	server := &http.Server{Handler: newHandler(s, embed), ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{Addr: addr, Handler: routes(&api{s, embed}), ReadHeaderTimeout: 5 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	failed := make(chan error, 1)
-	go func() { failed <- server.Serve(listener) }()
-	log.Printf("%d items loaded, listening on http://%s", s.len(), listener.Addr())
+	log.Printf("%d items loaded, starting on http://%s", s.len(), addr)
+	go func() { failed <- server.ListenAndServe() }()
 
 	select {
 	case err := <-failed:
@@ -52,101 +42,127 @@ func serve(addr, dir string, dim int) error {
 	}
 }
 
-// newHandler takes the embed function as a parameter so tests can run without
-// Ollama.
-func newHandler(s *store, embed func(string) ([]float32, error)) http.Handler {
-	toVector := func(text string) ([]float32, error) {
-		if err := checkText(text); err != nil {
-			return nil, err
-		}
-		vec, err := embed(text)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errEmbed, err)
-		}
-		return vec, nil
-	}
+// embed is a field so tests can run without Ollama.
+type api struct {
+	store *store
+	embed func(string) ([]float32, error)
+}
+
+func routes(a *api) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /upsert", a.upsert)
+	mux.HandleFunc("POST /replace", a.replace)
+	mux.HandleFunc("POST /delete", a.delete)
+	mux.HandleFunc("POST /search", a.search)
+	mux.HandleFunc("GET /stats", a.stats)
 
-	handle(mux, "POST /upsert", func(in struct {
-		Text string `json:"text"`
-	}) (any, error) {
-		vec, err := toVector(in.Text)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]bool{"ok": true}, s.upsert(in.Text, vec)
-	})
-	handle(mux, "POST /replace", func(in struct {
-		OldText string `json:"old_text"`
-		NewText string `json:"new_text"`
-	}) (any, error) {
-		vec, err := toVector(in.NewText)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]bool{"ok": true}, s.replace(in.OldText, in.NewText, vec)
-	})
-	handle(mux, "POST /delete", func(in struct {
-		Text string `json:"text"`
-	}) (any, error) {
-		deleted, err := s.delete(in.Text)
-		return map[string]bool{"deleted": deleted}, err
-	})
-	handle(mux, "POST /search", func(in struct {
-		Text string `json:"text"`
-	}) (any, error) {
-		vec, err := toVector(in.Text)
-		if err != nil {
-			return nil, err
-		}
-		found, err := s.search(vec)
-		if err != nil {
-			return nil, err
-		}
-		type result struct {
-			Text  string  `json:"text"`
-			Score float32 `json:"score"`
-		}
-		results := make([]result, len(found))
-		for i, f := range found {
-			results[i] = result{f.id, f.score}
-		}
-		return map[string]any{"results": results}, nil
-	})
-	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, http.StatusOK, map[string]int{"items": s.len(), "dimensions": s.vect.dim})
-	})
-
-	// Stops other websites open in a browser from changing a local store.
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
-// handle reads a JSON request, runs do, and writes the result as JSON.
-func handle[In any](mux *http.ServeMux, pattern string, do func(In) (any, error)) {
-	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		var in In
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
-		decoder.DisallowUnknownFields() // catches misspelled fields
-		if err := decoder.Decode(&in); err != nil {
-			reply(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("bad JSON: %v", err)})
-			return
-		}
-		out, err := do(in)
-		switch {
-		case errors.Is(err, errInvalid):
-			reply(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		case errors.Is(err, errEmbed):
-			reply(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		case err != nil:
-			log.Printf("%s: %v", pattern, err)
-			reply(w, http.StatusInternalServerError, map[string]string{"error": "the store could not complete the request"})
-		default:
-			reply(w, http.StatusOK, out)
-		}
-	})
+func (a *api) upsert(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Text string `json:"text"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	vec, err := a.toVector(in.Text)
+	if err == nil {
+		err = a.store.upsert(in.Text, vec)
+	}
+	reply(w, map[string]bool{"ok": true}, err)
 }
 
-func reply(w http.ResponseWriter, status int, body any) {
+func (a *api) replace(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		OldText string `json:"old_text"`
+		NewText string `json:"new_text"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	vec, err := a.toVector(in.NewText)
+	if err == nil {
+		err = a.store.replace(in.OldText, in.NewText, vec)
+	}
+	reply(w, map[string]bool{"ok": true}, err)
+}
+
+func (a *api) delete(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Text string `json:"text"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	deleted, err := a.store.delete(in.Text)
+	reply(w, map[string]bool{"deleted": deleted}, err)
+}
+
+func (a *api) search(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Text string `json:"text"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	var found []*scores
+	vec, err := a.toVector(in.Text)
+	if err == nil {
+		found, err = a.store.search(vec)
+	}
+
+	type result struct {
+		Text  string  `json:"text"`
+		Score float32 `json:"score"`
+	}
+	results := make([]result, len(found))
+	for i, f := range found {
+		results[i] = result{f.id, f.score}
+	}
+	reply(w, map[string]any{"results": results}, err)
+}
+
+func (a *api) stats(w http.ResponseWriter, r *http.Request) {
+	reply(w, map[string]int{"items": a.store.len(), "dimensions": a.store.vect.dim}, nil)
+}
+
+func (a *api) toVector(text string) ([]float32, error) {
+	if err := checkText(text); err != nil {
+		return nil, err
+	}
+	vec, err := a.embed(text)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errEmbed, err)
+	}
+	return vec, nil
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, in any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	decoder.DisallowUnknownFields() // catches misspelled fields
+	if err := decoder.Decode(in); err != nil {
+		reply(w, nil, fmt.Errorf("%w: bad JSON: %w", errInvalid, err))
+		return false
+	}
+	return true
+}
+
+func reply(w http.ResponseWriter, body any, err error) {
+	status := http.StatusOK
+	if err != nil {
+		message := err.Error()
+		switch {
+		case errors.Is(err, errInvalid):
+			status = http.StatusBadRequest
+		case errors.Is(err, errEmbed):
+			status = http.StatusBadGateway
+		default:
+			log.Print(err)
+			status, message = http.StatusInternalServerError, "the store could not complete the request"
+		}
+		body = map[string]string{"error": message}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(body)
